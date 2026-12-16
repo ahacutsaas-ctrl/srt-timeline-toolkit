@@ -1,19 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   cuesToText,
   detectAndDecode,
+  extractChapters,
+  formatChapters,
   inspectCues,
+  mergeBilingualCues,
+  parseChaptersText,
   parseSrt,
   parseVtt,
+  resolveSpeedFactor,
+  sanitizeChapterTitle,
+  scaleCues,
   serializeSrt,
   serializeVtt,
   shiftCues,
+  validateChapters,
   validateSubtitles,
 } from "../bin/srt-toolkit.mjs";
 
@@ -122,22 +130,26 @@ test("7. validateSubtitles detects invalid ranges, overlaps, flash cues, and pas
 
 test("8. CLI end-to-end executes vtt-to-srt, srt-to-vtt, to-txt, and validate subcommands", () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "srt-toolkit-test-"));
-  const vttOut = path.join(tmp, "out.vtt");
-  const srtOut = path.join(tmp, "roundtrip.srt");
-  const txtOut = path.join(tmp, "script.txt");
+  try {
+    const vttOut = path.join(tmp, "out.vtt");
+    const srtOut = path.join(tmp, "roundtrip.srt");
+    const txtOut = path.join(tmp, "script.txt");
 
-  execFileSync(process.execPath, [CLI, "srt-to-vtt", SAMPLE, "--out", vttOut]);
-  assert.ok(readFileSync(vttOut, "utf8").startsWith("WEBVTT"));
+    execFileSync(process.execPath, [CLI, "srt-to-vtt", SAMPLE, "--out", vttOut]);
+    assert.ok(readFileSync(vttOut, "utf8").startsWith("WEBVTT"));
 
-  execFileSync(process.execPath, [CLI, "vtt-to-srt", vttOut, "--out", srtOut]);
-  assert.match(readFileSync(srtOut, "utf8"), /00:00:00,000 -->/);
+    execFileSync(process.execPath, [CLI, "vtt-to-srt", vttOut, "--out", srtOut]);
+    assert.match(readFileSync(srtOut, "utf8"), /00:00:00,000 -->/);
 
-  execFileSync(process.execPath, [CLI, "to-txt", srtOut, "--timestamps", "--out", txtOut]);
-  assert.match(readFileSync(txtOut, "utf8"), /^\[00:00\]/);
+    execFileSync(process.execPath, [CLI, "to-txt", srtOut, "--timestamps", "--out", txtOut]);
+    assert.match(readFileSync(txtOut, "utf8"), /^\[00:00\]/);
 
-  const valJson = JSON.parse(execFileSync(process.execPath, [CLI, "validate", srtOut], { encoding: "utf8" }));
-  assert.equal(valJson.ok, true);
-  assert.equal(valJson.errorCount, 0);
+    const valJson = JSON.parse(execFileSync(process.execPath, [CLI, "validate", srtOut], { encoding: "utf8" }));
+    assert.equal(valJson.ok, true);
+    assert.equal(valJson.errorCount, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("9. CLI runs cleanly via symlink and from a directory path containing spaces", () => {
@@ -146,13 +158,242 @@ test("9. CLI runs cleanly via symlink and from a directory path containing space
     const linkPath = path.join(tmpSpace, "srt-toolkit-symlink.mjs");
     symlinkSync(CLI, linkPath);
     const linkVer = execFileSync(process.execPath, [linkPath, "--version"], { encoding: "utf8" }).trim();
-    assert.equal(linkVer, "1.1.0");
+    assert.equal(linkVer, "1.2.0");
 
     const spaceCopy = path.join(tmpSpace, "srt toolkit copy.mjs");
     copyFileSync(CLI, spaceCopy);
     const spaceVer = execFileSync(process.execPath, [spaceCopy, "--version"], { encoding: "utf8" }).trim();
-    assert.equal(spaceVer, "1.1.0");
+    assert.equal(spaceVer, "1.2.0");
   } finally {
     rmSync(tmpSpace, { recursive: true, force: true });
+  }
+});
+
+test("10. scaleCues (speed) scales by factor or FPS ratio and prevents negative/inverted ranges", () => {
+  const cues = [
+    { startMs: 1000, endMs: 3000, extra: "", text: "Normal cue" },
+    { startMs: 5000, endMs: 5000, extra: "", text: "Zero-duration cue" },
+    { startMs: -200, endMs: 100, extra: "", text: "Negative start cue" },
+  ];
+
+  const halfSpeed = scaleCues(cues, resolveSpeedFactor({ factor: 0.5 }));
+  assert.equal(halfSpeed[0].startMs, 500);
+  assert.equal(halfSpeed[0].endMs, 1500);
+  assert.equal(halfSpeed[1].startMs, 2500);
+  assert.equal(halfSpeed[1].endMs, 2501);
+  assert.equal(halfSpeed[2].startMs, 0);
+  assert.ok(halfSpeed[2].endMs > halfSpeed[2].startMs);
+
+  const fpsFactor = resolveSpeedFactor({ fromFps: 23.976, toFps: 25 });
+  assert.ok(Math.abs(fpsFactor - 23.976 / 25) < 1e-9);
+  const palCues = scaleCues([{ startMs: 10_000, endMs: 20_000, extra: "", text: "PAL" }], fpsFactor);
+  assert.equal(palCues[0].startMs, 9590);
+  assert.equal(palCues[0].endMs, 19181);
+
+  assert.throws(() => resolveSpeedFactor({ factor: 0 }), RangeError);
+  assert.throws(() => resolveSpeedFactor({ factor: -1.5 }), RangeError);
+  assert.throws(() => resolveSpeedFactor({ factor: 1.0, fromFps: 24, toFps: 25 }), RangeError);
+  assert.throws(() => resolveSpeedFactor({ fromFps: 24 }), RangeError);
+});
+
+test("11. extractChapters & validateChapters enforce YouTube rules (00:00, >=3, >=10s, 0 angle brackets)", () => {
+  const sampleCues = parseSrt(readFileSync(SAMPLE, "utf8"));
+  const extracted = extractChapters(sampleCues);
+  assert.equal(extracted.validation.ok, true);
+  assert.ok(extracted.chapters.length >= 3);
+  assert.equal(extracted.chapters[0].startMs, 0);
+  assert.equal(extracted.chapters[0].timestamp, "00:00");
+  assert.equal(/[<>]/.test(formatChapters(extracted.chapters)), false);
+
+  const angleCues = [
+    { startMs: 0, endMs: 12_000, extra: "", text: "Intro <script> & 10 > 5" },
+    { startMs: 12_000, endMs: 24_000, extra: "", text: "Middle > section" },
+    { startMs: 24_000, endMs: 36_000, extra: "", text: "Wrap <up>" },
+  ];
+  const cleaned = extractChapters(angleCues);
+  assert.equal(cleaned.validation.ok, true);
+  assert.equal(/[<>]/.test(formatChapters(cleaned.chapters)), false);
+
+  const badText = [
+    "00:05 Missing zero start",
+    "00:12 Too short & has <tag>",
+  ].join("\n");
+  const badReport = validateChapters(parseChaptersText(badText));
+  assert.equal(badReport.ok, false);
+  const codes = badReport.issues.map((i) => i.code);
+  assert.ok(codes.includes("MIN_CHAPTER_COUNT"));
+  assert.ok(codes.includes("STARTS_AT_ZERO"));
+  assert.ok(codes.includes("CHAPTER_TOO_SHORT"));
+  assert.ok(codes.includes("ANGLE_BRACKET_FORBIDDEN"));
+});
+
+test("12. mergeBilingualCues fixes A-1 greedy mismatch using best overlap + midpoint containment", () => {
+  // Exact A-1 audit repro: primary 0-2s and 2-4s; secondary 2.1-2.7s belongs strictly to primary #2.
+  const primary = [
+    { startMs: 0, endMs: 2000, extra: "", text: "First primary line" },
+    { startMs: 2000, endMs: 4000, extra: "", text: "Second primary line" },
+  ];
+  const secondary = [
+    { startMs: 2100, endMs: 2700, extra: "", text: "第二条副轨字幕" },
+  ];
+
+  const merged = mergeBilingualCues(primary, secondary, { order: "primary-top", toleranceMs: 500 });
+  assert.equal(merged.stats.matchedPairs, 1);
+  assert.equal(merged.stats.unmatchedSecondary, 0);
+  assert.equal(merged.cues.length, 2);
+  assert.equal(merged.cues[0].text, "First primary line");
+  assert.equal(merged.cues[1].text, "Second primary line\n第二条副轨字幕");
+
+  const flipped = mergeBilingualCues(primary, secondary, { order: "secondary-top", toleranceMs: 500 });
+  assert.equal(flipped.cues[1].text, "第二条副轨字幕\nSecond primary line");
+
+  // Unmatched secondary cue outside tolerance is kept by default and dropped with includeUnmatched=false.
+  const withFarSecondary = [
+    ...secondary,
+    { startMs: 9000, endMs: 10_000, extra: "", text: "Standalone secondary" },
+  ];
+  const kept = mergeBilingualCues(primary, withFarSecondary, { toleranceMs: 300 });
+  assert.equal(kept.stats.unmatchedSecondary, 1);
+  assert.equal(kept.cues.length, 3);
+  assert.equal(kept.cues[2].text, "Standalone secondary");
+
+  const dropped = mergeBilingualCues(primary, withFarSecondary, { toleranceMs: 300, includeUnmatched: false });
+  assert.equal(dropped.cues.length, 2);
+});
+
+test("13. CLI end-to-end executes speed, chapters, and bilingual subcommands", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "srt-toolkit-v12-"));
+  try {
+    const speedOut = path.join(tmp, "speed.srt");
+    const fpsOut = path.join(tmp, "fps.srt");
+    const chaptersOut = path.join(tmp, "chapters.txt");
+    const priPath = path.join(tmp, "en.srt");
+    const secPath = path.join(tmp, "zh.srt");
+    const biOut = path.join(tmp, "bilingual.srt");
+
+    const speedRes = JSON.parse(
+      execFileSync(process.execPath, [CLI, "speed", SAMPLE, "--factor", "0.5", "--out", speedOut], { encoding: "utf8" }),
+    );
+    assert.equal(speedRes.ok, true);
+    assert.equal(speedRes.factor, 0.5);
+    assert.match(readFileSync(speedOut, "utf8"), /00:00:00,000 --> 00:00:02,250/);
+
+    const fpsRes = JSON.parse(
+      execFileSync(process.execPath, [CLI, "speed", SAMPLE, "--from-fps", "23.976", "--to-fps", "25", "--out", fpsOut], {
+        encoding: "utf8",
+      }),
+    );
+    assert.equal(fpsRes.ok, true);
+    assert.ok(readFileSync(fpsOut, "utf8").includes("00:00:00,000 -->"));
+
+    execFileSync(process.execPath, [CLI, "chapters", SAMPLE, "--out", chaptersOut]);
+    const chValidation = JSON.parse(
+      execFileSync(process.execPath, [CLI, "chapters", chaptersOut, "--validate"], { encoding: "utf8" }),
+    );
+    assert.equal(chValidation.ok, true);
+    assert.ok(chValidation.chapterCount >= 3);
+
+    writeFileSync(
+      priPath,
+      "1\n00:00:00,000 --> 00:00:02,000\nLine one\n\n2\n00:00:02,000 --> 00:00:04,000\nLine two\n",
+      "utf8",
+    );
+    writeFileSync(secPath, "1\n00:00:02,100 --> 00:00:02,700\n第二行\n", "utf8");
+
+    const biRes = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [CLI, "bilingual", priPath, secPath, "--order", "secondary-top", "--tolerance", "500", "--out", biOut],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(biRes.ok, true);
+    assert.equal(biRes.matchedPairs, 1);
+    const biContent = readFileSync(biOut, "utf8");
+    assert.match(biContent, /1\n00:00:00,000 --> 00:00:02,000\nLine one\n\n2\n00:00:02,000 --> 00:00:04,000\n第二行\nLine two/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("14. CLI rejects invalid speed/bilingual/chapters-validate inputs with non-zero exit codes", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "srt-toolkit-err-"));
+  try {
+    const badCh = path.join(tmp, "bad-chapters.txt");
+    writeFileSync(badCh, "00:00 Intro\n00:05 <Too Short>\n", "utf8");
+
+    const r1 = spawnSync(process.execPath, [CLI, "chapters", badCh, "--validate"], { encoding: "utf8" });
+    assert.equal(r1.status, 1);
+    assert.equal(JSON.parse(r1.stdout).ok, false);
+
+    const r2 = spawnSync(process.execPath, [CLI, "speed", SAMPLE, "--factor", "-2"], { encoding: "utf8" });
+    assert.equal(r2.status, 1);
+
+    const r3 = spawnSync(process.execPath, [CLI, "bilingual", SAMPLE, SAMPLE, "--order", "invalid"], { encoding: "utf8" });
+    assert.equal(r3.status, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("15. CLI --help documents speed, chapters, and bilingual subcommands", () => {
+  const help = execFileSync(process.execPath, [CLI, "--help"], { encoding: "utf8" });
+  assert.match(help, /srt-timeline-toolkit v1\.2\.0/);
+  assert.match(help, /srt-toolkit speed /);
+  assert.match(help, /srt-toolkit chapters /);
+  assert.match(help, /srt-toolkit bilingual /);
+});
+
+test("16. sanitizeChapterTitle and extractChapters strip bare Chapter N: prefixes and report dropped short chapters", () => {
+  assert.equal(sanitizeChapterTitle("Chapter 2: <Main>", 80, "Section 2"), "Section 2");
+  assert.equal(sanitizeChapterTitle("Chapter 1: Opening Hook", 80, "Intro"), "Opening Hook");
+  assert.equal(sanitizeChapterTitle("<only-tag>", 80, "Section 3"), "Section 3");
+
+  // Repro from audit #11: 3 explicit chapter markers where chapter 3 has <10s remaining and chapter 2 only had <Main>.
+  const cues = [
+    { startMs: 0, endMs: 12_000, extra: "", text: "Chapter 1: Intro" },
+    { startMs: 12_000, endMs: 24_000, extra: "", text: "Chapter 2: <Main>" },
+    { startMs: 24_000, endMs: 30_000, extra: "", text: "Chapter 3: Outro" },
+  ];
+  const res = extractChapters(cues);
+  assert.equal(res.chapters.length, 2);
+  assert.equal(res.chapters[0].title, "Intro");
+  assert.equal(res.chapters[1].title, "Section 2");
+  assert.equal(res.droppedCount, 1);
+  assert.equal(res.validation.ok, false);
+  assert.ok(res.warnings.some((w) => /Dropped chapter at 00:24/.test(w)));
+  assert.ok(res.warnings.some((w) => /at least 3 chapters/.test(w)));
+});
+
+test("17. CLI chapters writes warnings to stderr when chapters are dropped or fewer than 3 remain", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "srt-toolkit-warn-"));
+  try {
+    const srtPath = path.join(tmp, "short-chapters.srt");
+    writeFileSync(
+      srtPath,
+      [
+        "1",
+        "00:00:00,000 --> 00:00:12,000",
+        "Chapter 1: Intro",
+        "",
+        "2",
+        "00:00:12,000 --> 00:00:24,000",
+        "Chapter 2: <Main>",
+        "",
+        "3",
+        "00:00:24,000 --> 00:00:30,000",
+        "Chapter 3: Wrap Up",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const run = spawnSync(process.execPath, [CLI, "chapters", srtPath], { encoding: "utf8" });
+    assert.equal(run.status, 0);
+    assert.match(run.stdout, /^00:00 Intro\n00:12 Section 2\n$/);
+    assert.doesNotMatch(run.stdout, /Chapter 2:/);
+    assert.match(run.stderr, /Warning: Dropped chapter at 00:24/);
+    assert.match(run.stderr, /Warning: YouTube chapters require at least 3 chapters/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

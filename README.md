@@ -1,15 +1,18 @@
 # srt-timeline-toolkit
 
-A zero-dependency Node.js CLI for fixing, converting, validating, and inspecting `.srt` & `.vtt` subtitle timelines before video editing or automated motion-graphics rendering.
+A zero-dependency Node.js (ESM) CLI for fixing, converting, scaling, merging, extracting chapters from, and validating `.srt` & `.vtt` subtitle timelines locally before video editing or motion-graphics rendering.
 
 ## What It Does (Zero Cloud, Zero Dependencies)
 
 - **`fix-encoding`**: Auto-detect and repair UTF-8 BOM, UTF-16LE/BE, GB18030/GBK, and Windows-1252 mojibake to clean UTF-8.
-- **`vtt-to-srt` / `srt-to-vtt`**: Cleanly convert WebVTT (including `MM:SS.mmm`, `NOTE`/`STYLE` blocks, cue settings) to SRT and back.
+- **`vtt-to-srt` / `srt-to-vtt`**: Convert WebVTT (including `MM:SS.mmm`, `NOTE`/`STYLE`/`REGION` blocks, and cue settings) to SRT and back.
 - **`shift`**: Offset every cue by positive or negative milliseconds (clamping cleanly at `00:00:00,000`).
+- **`speed`**: Scale subtitle timestamps by a numeric `--factor` (timestamp multiplier: `newTime = oldTime * factor`, i.e. the inverse of playback speed — use `--factor 0.5` for 2x faster playback or `--factor 2` for 0.5x slower playback) or frame-rate conversion (`--from-fps` / `--to-fps`), preventing negative or inverted timecode ranges.
+- **`chapters`**: Extract YouTube-ready chapter lists from `.srt`/`.vtt` (writing warnings to `stderr` if short chapters are dropped or fewer than 3 chapters remain) or validate existing chapter lists against YouTube rules (`00:00` start, `>= 3` chapters, `>= 10s` per chapter, `0` `<`/`>` angle brackets).
+- **`bilingual`**: Merge two subtitle tracks into a single bilingual `.srt` using maximum-overlap + midpoint-containment matching (with `--order primary-top|secondary-top` and `--tolerance <ms>`).
 - **`to-txt`**: Extract a clean plain-text transcript (line-by-line, `[MM:SS]` timestamped, or joined prose).
-- **`validate`**: Lint subtitle files for reversed timecodes, overlaps, empty cues, flash cues (<400ms), high reading speed, and non-UTF-8 encodings.
-- **`normalize` & `inspect`**: Renumber cues, strip HTML/VTT tags, and compute span duration, overlap count, and speaking WPM.
+- **`validate`**: Lint subtitle files for reversed timecodes, overlaps, empty cues, flash cues (`< 400ms`), high reading speed, and non-UTF-8 encodings.
+- **`normalize` & `inspect`**: Renumber cues, strip HTML/VTT tags, and compute span duration, overlap count, and estimated speaking WPM.
 
 ## Requirements
 
@@ -28,44 +31,42 @@ node bin/srt-toolkit.mjs vtt-to-srt sample.vtt --strip-tags --out restored.srt
 # 3. Shift every cue by +250ms (or negative values like -150)
 node bin/srt-toolkit.mjs shift examples/sample.srt --ms 250 --out shifted.srt
 
-# 4. Extract a plain-text transcript (optional --timestamps or --join-sentences)
+# 4. Scale subtitle timestamps by multiplier or frame rate
+# Note: --factor multiplies timestamps directly (inverse of web playback speed:
+# --factor 0.5 = 2x faster playback; --factor 2.0 = 0.5x slower playback).
+node bin/srt-toolkit.mjs speed examples/sample.srt --factor 0.5 --out fast.srt
+node bin/srt-toolkit.mjs speed examples/sample.srt --from-fps 23.976 --to-fps 25 --out pal.srt
+
+# 5. Extract or validate YouTube chapters (00:00 start, >=3 chapters, >=10s each, 0 angle brackets)
+node bin/srt-toolkit.mjs chapters examples/sample.srt --out chapters.txt
+node bin/srt-toolkit.mjs chapters chapters.txt --validate
+
+# 6. Merge two subtitle files into a bilingual SRT track
+node bin/srt-toolkit.mjs bilingual en.srt zh.srt --order primary-top --tolerance 500 --out bilingual.srt
+
+# 7. Extract a plain-text transcript (optional --timestamps or --join-sentences)
 node bin/srt-toolkit.mjs to-txt examples/sample.srt --timestamps --out transcript.txt
 
-# 5. Lint & validate timeline health (add --strict to fail on warnings)
+# 8. Lint & validate timeline health (add --strict to fail on warnings)
 node bin/srt-toolkit.mjs validate examples/sample.srt
 
-# 6. Normalize numbering/tags or inspect pacing & speaking WPM
+# 9. Normalize numbering/tags or inspect pacing & speaking WPM
 node bin/srt-toolkit.mjs normalize examples/sample.srt --strip-tags --out normalized.srt
 node bin/srt-toolkit.mjs inspect examples/sample.srt
 ```
 
-Run the included test suite:
+Run the included test suite (`node:test`):
 
 ```bash
 npm test
 ```
 
-## Workflow Context: Turning Clean SRT Files Into Motion Graphics
+## Browser Tools & Workflow Context
 
-Typical workflow estimates for **AI animated charts for online course creators** on a typical 3-minute talking-head online course lesson with ~28 visual data beats (1080p 60fps) (industry ranges & published pricing-formula estimates):
+If you only need clean `.srt` / `.vtt` files for Premiere Pro, DaVinci Resolve, CapCut, Final Cut Pro, or YouTube, this CLI is completely standalone and runs 100% locally.
 
-| Workflow / Tool | Typical Time | Est. Cost | Sync Behavior | Best Fit |
-|---|---|---|---|---|
-| Manual After Effects / Premiere | 4–6 hours (typical range) | $150–$300 (freelance industry estimate) | Frame-accurate (manual) | Flagship course trailers, bespoke 3D intros, and custom brand systems |
-| Screen Recording + Slide Decks (Screen Studio / Keynote) | 60–90 minutes (typical range) | $0–$29/mo (tool subscription) | Manual cut alignment | Live software walkthroughs, coding tutorials, and static slide narration |
-| Prompt-Based AI Video (Runway / Kling / Sora) | 35–50 minutes (typical retries) | $12–$25 (credit estimate) | Manual trimming required; chart labels often garbled | Photorealistic cinematic intros and conceptual physical scenes |
-| SRT-Driven Motion Charts (AhaCut) | Single-pass cloud render (minutes) | ~$1.70–$2.60 / 3-min lesson (formula estimate: 40 cr/s + 80 cr/backdrop; plans from $9/mo) | SRT timestamp-locked + ProRes 4444 alpha overlay | Animated lesson charts, frameworks, KPI counters, and talking-head overlays |
-
-### Tradeoffs to Keep in Mind
-
-- Screen recorders (Screen Studio, Tella, OBS) remain the best choice for live software demos and step-by-step UI tutorials.
-- Generative AI video models remain stronger for photorealistic storytelling hooks and physical-world metaphors.
-- Manual After Effects remains unmatched for flagship course trailers and custom 3D brand motion packages.
-- SRT-driven motion charts are purpose-built for recurring talking-head data visuals, frameworks, and legible typography synced directly to lesson subtitles.
-
-## Going Further
-
-If you only need clean `.srt` / `.vtt` files for Premiere, Resolve, CapCut, or YouTube, this CLI is completely standalone. If you also want to turn a cleaned `.srt` file directly into timeline-synced 1080p 60fps motion graphics or transparent ProRes 4444 alpha overlays, see the workflow guide and browser tools at [ahacut.com/motion-graphics-for-course-videos](https://ahacut.com/motion-graphics-for-course-videos?utm_source=github&utm_medium=oss_readme&utm_campaign=srt-timeline-toolkit).
+- Free browser-based subtitle utilities (encoding fix, VTT/ASS/SBV conversion, bilingual merge, speed/FPS resync, YouTube chapters, word/CPS counter): [ahacut.com/tools/](https://ahacut.com/tools/)
+- If you also want to turn a cleaned `.srt` file into timeline-synced 1080p motion graphics or transparent ProRes 4444 alpha overlays (published credit formula: `40 cr/s + 80 cr/img`; plans from `$9/mo`), see [ahacut.com/srt-to-motion-graphics/](https://ahacut.com/srt-to-motion-graphics/) or the agent skill manifest at [ahacut.com/skill.md](https://ahacut.com/skill.md).
 
 ## License
 

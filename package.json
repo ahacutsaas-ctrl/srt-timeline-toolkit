@@ -1,7 +1,7 @@
 {
   "name": "srt-timeline-toolkit",
-  "version": "1.1.0",
-  "description": "Zero-dependency CLI to fix SRT/VTT subtitle encoding, convert VTT <-> SRT, shift millisecond timestamps, extract plain-text transcripts, validate timelines, and inspect pacing.",
+  "version": "1.2.0",
+  "description": "Zero-dependency Node.js CLI to fix SRT/VTT encoding, convert VTT <-> SRT, shift and speed/FPS-scale timelines, extract/validate YouTube chapters, merge bilingual SRT tracks, extract plain-text transcripts, and validate subtitle health.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -18,6 +18,10 @@
     "subtitles",
     "transcript",
     "validator",
+    "speed",
+    "fps",
+    "youtube-chapters",
+    "bilingual",
     "video-editing",
     "motion-graphics",
     "cli",
@@ -28,7 +32,7 @@
   "engines": {
     "node": ">=18"
   },
-  "homepage": "https://ahacut.com/motion-graphics-for-course-videos",
+  "homepage": "https://ahacut.com/tools/",
   "repository": {
     "type": "git",
     "url": "https://github.com/ahacutsaas-ctrl/srt-timeline-toolkit.git"

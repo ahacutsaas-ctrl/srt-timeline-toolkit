@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * srt-timeline-toolkit — Zero-dependency CLI for fixing SRT/VTT subtitle encoding,
- * converting VTT <-> SRT, shifting millisecond timestamps, extracting plain-text
- * transcripts, normalizing cues, inspecting pacing, and linting subtitle timelines.
+ * converting VTT <-> SRT, shifting and speed/FPS-scaling timelines, extracting/validating
+ * YouTube chapters, merging bilingual SRT tracks, extracting plain-text transcripts,
+ * normalizing cues, inspecting pacing, and linting subtitle timelines.
  *
  * MIT License — https://ahacut.com
  */
@@ -10,9 +11,10 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const CUE_TIME_RE =
   /^(?:(\d{1,3}):)?(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{2}):(\d{2})[,.](\d{1,3})(.*)$/;
+const CHAPTER_LINE_RE = /^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:\s+|$)(.*)$/;
 
 function pad(n, width = 2) {
   return String(Math.max(0, Math.floor(n))).padStart(width, "0");
@@ -183,6 +185,410 @@ export function shiftCues(cues, deltaMs) {
   });
 }
 
+export function resolveSpeedFactor({ factor, fromFps, toFps } = {}) {
+  const hasFactor = factor !== undefined;
+  const hasFps = fromFps !== undefined || toFps !== undefined;
+
+  if (hasFactor && hasFps) {
+    throw new RangeError("Provide either --factor or --from-fps/--to-fps, not both.");
+  }
+  if (hasFactor) {
+    const num = Number(factor);
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new RangeError("Invalid --factor: must be a finite number greater than 0.");
+    }
+    return num;
+  }
+  if (hasFps) {
+    const from = Number(fromFps);
+    const to = Number(toFps);
+    if (!Number.isFinite(from) || from <= 0 || !Number.isFinite(to) || to <= 0) {
+      throw new RangeError("Both --from-fps and --to-fps must be finite numbers greater than 0.");
+    }
+    return from / to;
+  }
+  throw new RangeError("Missing scaling arguments: pass --factor <num> or --from-fps <fps> --to-fps <fps>.");
+}
+
+export function scaleCues(cues, factor) {
+  if (!Number.isFinite(factor) || factor <= 0) {
+    throw new RangeError("Scale factor must be a finite number greater than 0.");
+  }
+  return cues.map((c) => {
+    const startMs = Math.max(0, Math.round(Math.max(0, c.startMs) * factor));
+    const rawEndMs = Math.round(Math.max(0, c.endMs) * factor);
+    const endMs = Math.max(startMs + 1, rawEndMs);
+    return { ...c, startMs, endMs };
+  });
+}
+
+export function sanitizeChapterTitle(raw, maxLength = 80, fallback = "Chapter") {
+  let cleaned = stripSubtitleTags(raw)
+    .replace(/[<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  cleaned = cleaned
+    .replace(/^#+\s*/, "")
+    .replace(/^\[chapter\]\s*/i, "")
+    .replace(/^chapter\s+\d+\s*[:.\-–—]\s*/i, "")
+    .replace(/^chapter\s+\d+\s*$/i, "")
+    .replace(/[:;,\-–—]+$/, "")
+    .trim();
+  if (!cleaned) return fallback;
+  if (cleaned.length <= maxLength) return cleaned;
+  const slice = cleaned.slice(0, maxLength);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxLength * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return cut.replace(/[,;:\-–—]+$/, "").trim() || fallback;
+}
+
+export function parseChaptersText(text) {
+  const lines = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n");
+  const chapters = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    const m = trimmed.match(CHAPTER_LINE_RE);
+    if (!m) continue;
+    const hasHours = m[1] !== undefined;
+    const h = hasHours ? Number(m[1]) : 0;
+    const min = Number(m[2]);
+    const sec = Number(m[3]);
+    if (min >= 60 && hasHours) continue;
+    if (sec >= 60) continue;
+    const startMs = ((h * 60 + min) * 60 + sec) * 1000;
+    const rawTimestamp = hasHours ? `${m[1]}:${m[2]}:${m[3]}` : `${m[2]}:${m[3]}`;
+    chapters.push({
+      startMs,
+      timestamp: formatShortTimestamp(startMs),
+      rawTimestamp,
+      title: (m[4] || "").trim(),
+      line: i + 1,
+    });
+  }
+  return chapters;
+}
+
+export function validateChapters(chapters, { totalDurationMs = null } = {}) {
+  const issues = [];
+
+  if (chapters.length < 3) {
+    issues.push({
+      severity: "error",
+      chapter: null,
+      code: "MIN_CHAPTER_COUNT",
+      message: `YouTube chapters require at least 3 chapters (found ${chapters.length})`,
+    });
+  }
+
+  if (chapters.length > 0 && chapters[0].startMs !== 0) {
+    issues.push({
+      severity: "error",
+      chapter: 1,
+      code: "STARTS_AT_ZERO",
+      message: `First chapter must start at 00:00 (found ${chapters[0].timestamp || formatShortTimestamp(chapters[0].startMs)})`,
+    });
+  }
+
+  for (let i = 0; i < chapters.length; i++) {
+    const ch = chapters[i];
+    const num = i + 1;
+    const title = String(ch.title || "").trim();
+
+    if (!title) {
+      issues.push({
+        severity: "error",
+        chapter: num,
+        code: "EMPTY_CHAPTER_TITLE",
+        message: "Chapter title cannot be empty",
+      });
+    }
+    if (/[<>]/.test(title)) {
+      issues.push({
+        severity: "error",
+        chapter: num,
+        code: "ANGLE_BRACKET_FORBIDDEN",
+        message: "YouTube chapter titles must not contain '<' or '>' angle brackets",
+      });
+    }
+    if (i > 0) {
+      const gapMs = ch.startMs - chapters[i - 1].startMs;
+      if (gapMs <= 0) {
+        issues.push({
+          severity: "error",
+          chapter: num,
+          code: "NON_ASCENDING_TIMESTAMP",
+          message: `Timestamp (${formatShortTimestamp(ch.startMs)}) must be strictly greater than previous chapter (${formatShortTimestamp(chapters[i - 1].startMs)})`,
+        });
+      } else if (gapMs < 10_000) {
+        issues.push({
+          severity: "error",
+          chapter: num,
+          code: "CHAPTER_TOO_SHORT",
+          message: `Chapter ${num - 1} is ${(gapMs / 1000).toFixed(1)}s long (YouTube requires >= 10s per chapter)`,
+        });
+      }
+    }
+  }
+
+  if (totalDurationMs !== null && Number.isFinite(totalDurationMs) && chapters.length > 0) {
+    const last = chapters[chapters.length - 1];
+    const tailMs = totalDurationMs - last.startMs;
+    if (tailMs < 10_000) {
+      issues.push({
+        severity: "error",
+        chapter: chapters.length,
+        code: "CHAPTER_TOO_SHORT",
+        message: `Final chapter is ${(tailMs / 1000).toFixed(1)}s long (YouTube requires >= 10s per chapter)`,
+      });
+    }
+  }
+
+  const errorCount = issues.filter((x) => x.severity === "error").length;
+  return {
+    ok: errorCount === 0,
+    chapterCount: chapters.length,
+    errorCount,
+    issues,
+  };
+}
+
+export function extractChapters(cues, { intervalSec = null, minGapSec = 10, maxChapters = 12, maxTitleLength = 80 } = {}) {
+  const sorted = [...cues]
+    .filter((c) => String(c.text || "").trim().length > 0)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  if (sorted.length === 0) {
+    const validation = validateChapters([], { totalDurationMs: 0 });
+    return {
+      chapters: [],
+      totalDurationMs: 0,
+      droppedCount: 0,
+      warnings: validation.issues.map((i) => i.message),
+      validation,
+    };
+  }
+
+  const totalDurationMs = Math.max(...sorted.map((c) => c.endMs));
+  const minGapMs = Math.max(10_000, Math.round(minGapSec * 1000));
+  const cap = Math.max(3, Math.round(maxChapters));
+  const explicitMarkerRe = /^\s*(?:#+\s*|\[chapter\]\s*)?chapter\s+\d+\b|^\s*\[chapter\]/i;
+  const explicitCues = sorted.filter((c) => explicitMarkerRe.test(c.text));
+
+  let chapters = [];
+  let droppedCount = 0;
+  const warnings = [];
+
+  if (explicitCues.length >= 2 && (intervalSec === null || intervalSec === undefined)) {
+    chapters.push({
+      startMs: 0,
+      timestamp: "00:00",
+      title: sanitizeChapterTitle(explicitCues[0].text, maxTitleLength, "Intro"),
+    });
+    for (let i = 1; i < explicitCues.length && chapters.length < cap; i++) {
+      const cue = explicitCues[i];
+      const prevStartMs = chapters[chapters.length - 1].startMs;
+      const cueSecMs = Math.round(Math.max(0, cue.startMs) / 1000) * 1000;
+      const tailRemainingMs = totalDurationMs - cueSecMs;
+      if (cueSecMs - prevStartMs < minGapMs) {
+        droppedCount++;
+        warnings.push(
+          `Dropped chapter at ${formatShortTimestamp(cueSecMs)}: gap from previous chapter is ${((cueSecMs - prevStartMs) / 1000).toFixed(1)}s (< ${minGapMs / 1000}s).`,
+        );
+        continue;
+      }
+      if (tailRemainingMs < minGapMs) {
+        droppedCount++;
+        warnings.push(
+          `Dropped chapter at ${formatShortTimestamp(cueSecMs)}: remaining duration is ${(tailRemainingMs / 1000).toFixed(1)}s (< ${minGapMs / 1000}s).`,
+        );
+        continue;
+      }
+      chapters.push({
+        startMs: cueSecMs,
+        timestamp: formatShortTimestamp(cueSecMs),
+        title: sanitizeChapterTitle(cue.text, maxTitleLength, `Section ${chapters.length + 1}`),
+      });
+    }
+  } else {
+    const pickWithGap = (gapMs) => {
+      const picked = [
+        {
+          startMs: 0,
+          timestamp: "00:00",
+          title: sanitizeChapterTitle(sorted[0].text, maxTitleLength, "Intro"),
+        },
+      ];
+      let droppedShortTail = 0;
+      for (let i = 1; i < sorted.length && picked.length < cap; i++) {
+        const cue = sorted[i];
+        const prevStartMs = picked[picked.length - 1].startMs;
+        let cueSecMs = Math.round(Math.max(0, cue.startMs) / 1000) * 1000;
+        if (cueSecMs < prevStartMs + gapMs && prevStartMs + gapMs < cue.endMs) {
+          cueSecMs = Math.ceil((prevStartMs + gapMs) / 1000) * 1000;
+        }
+        const tailRemainingMs = totalDurationMs - cueSecMs;
+        if (cueSecMs - prevStartMs >= gapMs && cueSecMs < cue.endMs) {
+          if (tailRemainingMs < minGapMs) {
+            droppedShortTail++;
+            continue;
+          }
+          picked.push({
+            startMs: cueSecMs,
+            timestamp: formatShortTimestamp(cueSecMs),
+            title: sanitizeChapterTitle(cue.text, maxTitleLength, `Section ${picked.length + 1}`),
+          });
+        }
+      }
+      return { picked, droppedShortTail };
+    };
+
+    let targetGapMs;
+    if (intervalSec !== null && intervalSec !== undefined) {
+      const parsedInterval = Number(intervalSec);
+      if (!Number.isFinite(parsedInterval) || parsedInterval < 10) {
+        throw new RangeError("--interval must be a finite number >= 10 seconds.");
+      }
+      targetGapMs = Math.round(parsedInterval * 1000);
+    } else {
+      const desiredCount = Math.min(cap, Math.max(3, Math.round(totalDurationMs / 60_000)));
+      targetGapMs = Math.max(minGapMs, Math.floor(totalDurationMs / desiredCount));
+    }
+
+    let result = pickWithGap(targetGapMs);
+    if ((intervalSec === null || intervalSec === undefined) && result.picked.length < 3 && targetGapMs > minGapMs) {
+      result = pickWithGap(minGapMs);
+    }
+    chapters = result.picked;
+    droppedCount = result.droppedShortTail;
+    if (droppedCount > 0 && chapters.length < 3) {
+      warnings.push(
+        `Skipped ${droppedCount} candidate chapter(s) near the end of the timeline because fewer than ${minGapMs / 1000}s remained.`,
+      );
+    }
+  }
+
+  const validation = validateChapters(chapters, { totalDurationMs });
+  for (const issue of validation.issues) {
+    warnings.push(issue.message);
+  }
+  return { chapters, totalDurationMs, droppedCount, warnings, validation };
+}
+
+export function formatChapters(chapters) {
+  return chapters.map((ch) => `${formatShortTimestamp(ch.startMs)} ${ch.title}`).join("\n") + (chapters.length ? "\n" : "");
+}
+
+export function mergeBilingualCues(
+  primaryCues,
+  secondaryCues,
+  { order = "primary-top", toleranceMs = 500, includeUnmatched = true } = {},
+) {
+  if (order !== "primary-top" && order !== "secondary-top") {
+    throw new RangeError('Invalid --order: expected "primary-top" or "secondary-top".');
+  }
+  if (!Number.isFinite(toleranceMs) || toleranceMs < 0) {
+    throw new RangeError("Invalid --tolerance: must be a finite number >= 0.");
+  }
+
+  const tol = Math.round(toleranceMs);
+  const primary = primaryCues.filter((c) => String(c.text || "").trim().length > 0);
+  const secondary = secondaryCues.filter((c) => String(c.text || "").trim().length > 0);
+
+  if (primary.length === 0 && secondary.length === 0) {
+    return {
+      cues: [],
+      stats: { totalCues: 0, primaryCues: 0, secondaryCues: 0, matchedPairs: 0, unmatchedSecondary: 0 },
+    };
+  }
+
+  const assignedByPrimary = primary.map(() => []);
+  const usedSecondary = new Set();
+
+  secondary.forEach((s, sIdx) => {
+    const sMid = (s.startMs + s.endMs) / 2;
+    let bestPIdx = -1;
+    let bestOverlap = -Infinity;
+    let bestContains = false;
+    let bestDist = Infinity;
+    let bestDur = Infinity;
+
+    primary.forEach((p, pIdx) => {
+      const overlap = Math.min(p.endMs, s.endMs) - Math.max(p.startMs, s.startMs);
+      const pMid = (p.startMs + p.endMs) / 2;
+      const dist = Math.abs(pMid - sMid);
+      const windowOverlap = Math.min(p.endMs + tol, s.endMs) - Math.max(p.startMs - tol, s.startMs);
+      if (!(overlap > 0 || windowOverlap >= 0 || dist <= tol)) return;
+
+      const effOverlap = Math.max(0, overlap);
+      const strictlyContains = sMid >= p.startMs && sMid <= p.endMs;
+      const pDur = Math.max(0, p.endMs - p.startMs);
+
+      const isBetter =
+        bestPIdx === -1 ||
+        effOverlap > bestOverlap ||
+        (effOverlap === bestOverlap && strictlyContains && !bestContains) ||
+        (effOverlap === bestOverlap && strictlyContains === bestContains && dist < bestDist) ||
+        (effOverlap === bestOverlap && strictlyContains === bestContains && dist === bestDist && pDur < bestDur);
+
+      if (isBetter) {
+        bestPIdx = pIdx;
+        bestOverlap = effOverlap;
+        bestContains = strictlyContains;
+        bestDist = dist;
+        bestDur = pDur;
+      }
+    });
+
+    if (bestPIdx !== -1) {
+      assignedByPrimary[bestPIdx].push(sIdx);
+      usedSecondary.add(sIdx);
+    }
+  });
+
+  const merged = [];
+  let matchedPairs = 0;
+
+  primary.forEach((p, pIdx) => {
+    const matchedIdxs = assignedByPrimary[pIdx].sort((a, b) => secondary[a].startMs - secondary[b].startMs);
+    const priText = p.text.trim();
+    if (matchedIdxs.length > 0) {
+      matchedPairs++;
+      const secText = matchedIdxs.map((idx) => secondary[idx].text.trim()).join("\n");
+      const text = order === "primary-top" ? `${priText}\n${secText}` : `${secText}\n${priText}`;
+      merged.push({ startMs: p.startMs, endMs: p.endMs, extra: p.extra || "", text });
+    } else {
+      merged.push({ startMs: p.startMs, endMs: p.endMs, extra: p.extra || "", text: priText });
+    }
+  });
+
+  let unmatchedSecondary = 0;
+  secondary.forEach((s, sIdx) => {
+    if (!usedSecondary.has(sIdx)) {
+      unmatchedSecondary++;
+      if (includeUnmatched) {
+        merged.push({ startMs: s.startMs, endMs: s.endMs, extra: s.extra || "", text: s.text.trim() });
+      }
+    }
+  });
+
+  merged.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  return {
+    cues: merged,
+    stats: {
+      totalCues: merged.length,
+      primaryCues: primary.length,
+      secondaryCues: secondary.length,
+      matchedPairs,
+      unmatchedSecondary,
+    },
+  };
+}
+
 export function inspectCues(cues) {
   if (cues.length === 0) {
     return { cueCount: 0, firstStartMs: 0, lastEndMs: 0, spanSeconds: 0, overlaps: 0, wordCount: 0, estimatedWpm: 0 };
@@ -316,6 +722,9 @@ function printHelp() {
 Usage:
   srt-toolkit fix-encoding <in.srt> [--from auto|gb18030|big5|utf-16le|windows-1252] [--out <out.srt>]
   srt-toolkit shift <in.srt|vtt> --ms <deltaMs> [--out <out.srt>]
+  srt-toolkit speed <in.srt|vtt> (--factor <num> | --from-fps <fps> --to-fps <fps>) [--out <out.srt>]
+  srt-toolkit chapters <in.srt|vtt|txt> [--validate] [--interval <sec>] [--max <count>] [--json] [--out <out.txt>]
+  srt-toolkit bilingual <primary.srt|vtt> <secondary.srt|vtt> [--order primary-top|secondary-top] [--tolerance <ms>] [--drop-unmatched] [--out <out.srt>]
   srt-toolkit normalize <in.srt|vtt> [--strip-tags] [--out <out.srt>]
   srt-toolkit vtt-to-srt <in.vtt> [--strip-tags] [--out <out.srt>]
   srt-toolkit srt-to-vtt <in.srt> [--strip-tags] [--out <out.vtt>]
@@ -326,7 +735,7 @@ Usage:
 }
 
 function runCli(argv) {
-  const [cmd, inputFile] = argv;
+  const [cmd, inputFile, secondArg] = argv;
   if (!cmd || cmd === "--help" || cmd === "-h") {
     printHelp();
     return;
@@ -335,12 +744,45 @@ function runCli(argv) {
     console.log(VERSION);
     return;
   }
-  if (!inputFile) {
+  if (!inputFile || inputFile.startsWith("--")) {
     console.error(`Missing input subtitle file for command "${cmd}". Run with --help.`);
     process.exit(1);
   }
-  const absIn = path.resolve(inputFile);
   const outPath = getFlag(argv, "out");
+
+  if (cmd === "bilingual") {
+    if (!secondArg || secondArg.startsWith("--")) {
+      console.error('Command "bilingual" requires two input files: <primary.srt|vtt> <secondary.srt|vtt>.');
+      process.exit(1);
+    }
+    const absPri = path.resolve(inputFile);
+    const absSec = path.resolve(secondArg);
+    const priDecoded = detectAndDecode(readFileSync(absPri), "auto");
+    const secDecoded = detectAndDecode(readFileSync(absSec), "auto");
+    const priCues = parseSubtitles(priDecoded.text, absPri).cues;
+    const secCues = parseSubtitles(secDecoded.text, absSec).cues;
+    const order = getFlag(argv, "order") || "primary-top";
+    const tolRaw = getFlag(argv, "tolerance");
+    const toleranceMs = tolRaw !== undefined ? Number(tolRaw) : 500;
+    const includeUnmatched = !argv.includes("--drop-unmatched");
+    let merged;
+    try {
+      merged = mergeBilingualCues(priCues, secCues, { order, toleranceMs, includeUnmatched });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    const output = serializeSrt(merged.cues);
+    if (outPath) {
+      writeFileSync(path.resolve(outPath), output, "utf8");
+      console.log(JSON.stringify({ ok: true, command: cmd, order, toleranceMs, ...merged.stats, output: outPath }));
+    } else {
+      process.stdout.write(output);
+    }
+    return;
+  }
+
+  const absIn = path.resolve(inputFile);
   const rawBuf = readFileSync(absIn);
 
   if (cmd === "fix-encoding") {
@@ -357,6 +799,77 @@ function runCli(argv) {
   }
 
   const { encoding, text } = detectAndDecode(rawBuf, "auto");
+
+  if (cmd === "chapters") {
+    const validateOnly = argv.includes("--validate");
+    const asJson = argv.includes("--json");
+    const intervalRaw = getFlag(argv, "interval");
+    const maxRaw = getFlag(argv, "max");
+    const intervalSec = intervalRaw !== undefined ? Number(intervalRaw) : null;
+    const maxChapters = maxRaw !== undefined ? Number(maxRaw) : 12;
+
+    const ext = path.extname(absIn).toLowerCase();
+    const looksLikeSubtitle =
+      ext === ".srt" || ext === ".vtt" || text.split(/\r?\n/).some((line) => CUE_TIME_RE.test(line.trim()));
+
+    if (validateOnly) {
+      let chapters;
+      let totalDurationMs = null;
+      let mode = "chapters-text";
+      if (looksLikeSubtitle) {
+        mode = "subtitle-extract";
+        const { cues } = parseSubtitles(text, absIn);
+        try {
+          const extracted = extractChapters(cues, { intervalSec, maxChapters });
+          chapters = extracted.chapters;
+          totalDurationMs = extracted.totalDurationMs;
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        }
+      } else {
+        chapters = parseChaptersText(text);
+      }
+      const report = validateChapters(chapters, { totalDurationMs });
+      console.log(JSON.stringify({ file: inputFile, mode, ...report, chapters }, null, 2));
+      if (!report.ok) {
+        process.exit(1);
+      }
+      return;
+    }
+
+    const { cues } = parseSubtitles(text, absIn);
+    let extracted;
+    try {
+      extracted = extractChapters(cues, { intervalSec, maxChapters });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    if (extracted.warnings.length > 0) {
+      for (const w of extracted.warnings) {
+        console.error(`Warning: ${w}`);
+      }
+    }
+    const output = asJson ? JSON.stringify(extracted, null, 2) + "\n" : formatChapters(extracted.chapters);
+    if (outPath) {
+      writeFileSync(path.resolve(outPath), output, "utf8");
+      console.log(
+        JSON.stringify({
+          ok: extracted.validation.ok,
+          command: cmd,
+          chapterCount: extracted.chapters.length,
+          droppedCount: extracted.droppedCount,
+          errorCount: extracted.validation.errorCount,
+          warnings: extracted.warnings,
+          output: outPath,
+        }),
+      );
+    } else {
+      process.stdout.write(output);
+    }
+    return;
+  }
 
   if (cmd === "validate") {
     const strict = argv.includes("--strict");
@@ -395,6 +908,28 @@ function runCli(argv) {
   }
 
   const { cues } = parseSubtitles(text, absIn);
+
+  if (cmd === "speed") {
+    const factorRaw = getFlag(argv, "factor");
+    const fromFpsRaw = getFlag(argv, "from-fps");
+    const toFpsRaw = getFlag(argv, "to-fps");
+    let factor;
+    try {
+      factor = resolveSpeedFactor({ factor: factorRaw, fromFps: fromFpsRaw, toFps: toFpsRaw });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    const scaled = scaleCues(cues, factor);
+    const output = serializeSrt(scaled);
+    if (outPath) {
+      writeFileSync(path.resolve(outPath), output, "utf8");
+      console.log(JSON.stringify({ ok: true, command: cmd, factor: Number(factor.toFixed(6)), cues: scaled.length, output: outPath }));
+    } else {
+      process.stdout.write(output);
+    }
+    return;
+  }
 
   if (cmd === "to-txt") {
     const timestamps = argv.includes("--timestamps");
